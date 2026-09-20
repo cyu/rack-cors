@@ -330,6 +330,18 @@ describe Rack::Cors do
       _(last_response).must_render_cors_success
     end
 
+    it 'should add Vary header just like a non-preflight CORS response does' do
+      preflight_request('http://localhost:3000', '/')
+      _(last_response).must_render_cors_success
+      _(last_response.headers['Vary']).must_equal 'Origin'
+    end
+
+    it 'should add Vary header based on :vary option, same as a non-preflight request' do
+      preflight_request('http://localhost:3000', '/vary_test')
+      _(last_response).must_render_cors_success
+      _(last_response.headers['Vary']).must_equal 'Origin, Host'
+    end
+
     it 'should allow header case insensitive match' do
       preflight_request('http://localhost:3000', '/single_header', headers: 'X-Domain-Token')
       _(last_response).must_render_cors_success

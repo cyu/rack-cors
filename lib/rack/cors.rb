@@ -82,6 +82,7 @@ module Rack
           return [400, {}, []] unless Rack::Utils.valid_path?(path)
 
           headers = process_preflight(env, path)
+          apply_vary_header!(headers, resource_for_path(path))
           debug(env) do
             "Preflight Headers:\n" +
               headers.collect { |kv| "  #{kv.join(': ')}" }.join("\n")
@@ -113,15 +114,7 @@ module Rack
       # Vary header should ALWAYS mention Origin if there's ANY chance for the
       # response to be different depending on the Origin header value.
       # Better explained here: http://www.fastly.com/blog/best-practices-for-using-the-vary-header/
-      if vary_resource
-        vary = headers['vary']
-        cors_vary_headers = if vary_resource.vary_headers&.any?
-                              vary_resource.vary_headers
-                            else
-                              DEFAULT_VARY_HEADERS
-                            end
-        headers['vary'] = ((vary ? [vary].flatten.map { |v| v.split(/,\s*/) }.flatten : []) + cors_vary_headers).uniq.join(', ')
-      end
+      apply_vary_header!(headers, vary_resource)
 
       result = env[ENV_KEY]
       result.append_header(headers) if debug? && result
@@ -199,6 +192,18 @@ module Rack
         return found if found
       end
       nil
+    end
+
+    def apply_vary_header!(headers, resource)
+      return unless resource
+
+      vary = headers['vary']
+      cors_vary_headers = if resource.vary_headers&.any?
+                            resource.vary_headers
+                          else
+                            DEFAULT_VARY_HEADERS
+                          end
+      headers['vary'] = ((vary ? [vary].flatten.map { |v| v.split(/,\s*/) }.flatten : []) + cors_vary_headers).uniq.join(', ')
     end
 
     def match_resource(path, env)
