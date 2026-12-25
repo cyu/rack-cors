@@ -6,8 +6,18 @@ module Rack
       # All CORS routes need to accept CORS simple headers at all times
       # {https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Access-Control-Allow-Headers}
       CORS_SIMPLE_HEADERS = %w[accept accept-language content-language content-type].freeze
+      CORS_SIMPLE_HEADERS_MAP = {
+        'accept' => true,
+        'accept-language' => true,
+        'content-language' => true,
+        'content-type' => true
+      }.freeze
+      USE_HEADER_HASH = !defined?(Rack::Headers)
+      COMMA_SPLIT_REGEX = /,\s*/.freeze
+      private_constant :CORS_SIMPLE_HEADERS_MAP, :USE_HEADER_HASH, :COMMA_SPLIT_REGEX
 
-      attr_accessor :path, :methods, :headers, :expose, :max_age, :credentials, :pattern, :if_proc, :vary_headers
+      attr_accessor :path, :headers, :credentials, :pattern, :if_proc
+      attr_reader :methods, :expose, :max_age, :vary_headers
 
       def initialize(public_resource, path, opts = {})
         raise CorsMisconfigurationError if public_resource && opts[:credentials] == true
@@ -36,8 +46,52 @@ module Rack
         self.expose = opts[:expose] ? [opts[:expose]].flatten : nil
       end
 
+      def methods=(value)
+        @methods = value
+        @allow_methods_header = nil
+        @allowed_methods_lookup = nil
+      end
+
+      def expose=(value)
+        @expose = value
+        @expose_headers = nil
+      end
+
+      def max_age=(value)
+        @max_age = value
+        @max_age_header = nil
+      end
+
+      def vary_headers=(value)
+        @vary_headers = value
+        @effective_vary_headers = nil
+        @default_vary_header = nil
+      end
+
+      def effective_vary_headers
+        @effective_vary_headers ||=
+          if @vary_headers&.any?
+            @vary_headers
+          else
+            Rack::Cors::DEFAULT_VARY_HEADERS
+          end
+      end
+
+      def default_vary_header
+        @default_vary_header ||=
+          if effective_vary_headers.equal?(Rack::Cors::DEFAULT_VARY_HEADERS)
+            Rack::Cors::DEFAULT_VARY_HEADER
+          else
+            effective_vary_headers.uniq.join(', ').freeze
+          end
+      end
+
       def matches_path?(path)
-        pattern =~ path
+        if pattern.is_a?(Regexp)
+          pattern.match?(path)
+        else
+          pattern =~ path
+        end
       end
 
       def match?(path, env)
@@ -45,28 +99,35 @@ module Rack
       end
 
       def process_preflight(env, result)
-        headers = {}
-
         request_method = env[Rack::Cors::HTTP_ACCESS_CONTROL_REQUEST_METHOD]
-        result.miss(Result::MISS_NO_METHOD) && (return headers) if request_method.nil?
-        result.miss(Result::MISS_DENY_METHOD) && (return headers) unless methods.include?(request_method.downcase)
+        if request_method.nil?
+          result.miss(Result::MISS_NO_METHOD)
+          return {}
+        end
+        unless allow_method?(request_method)
+          result.miss(Result::MISS_DENY_METHOD)
+          return {}
+        end
 
         request_headers = env[Rack::Cors::HTTP_ACCESS_CONTROL_REQUEST_HEADERS]
-        result.miss(Result::MISS_DENY_HEADER) && (return headers) if request_headers && !allow_headers?(request_headers)
+        if request_headers && !allow_headers?(request_headers)
+          result.miss(Result::MISS_DENY_HEADER)
+          return {}
+        end
 
         result.hit = true
-        headers.merge(to_preflight_headers(env))
+        to_preflight_headers(env)
       end
 
       def to_headers(env)
         h = {
           'access-control-allow-origin' => origin_for_response_header(env[Rack::Cors::HTTP_ORIGIN]),
-          'access-control-allow-methods' => methods.collect { |m| m.to_s.upcase }.join(', '),
-          'access-control-expose-headers' => expose.nil? ? '' : expose.join(', '),
-          'access-control-max-age' => max_age.to_s
+          'access-control-allow-methods' => allow_methods_header,
+          'access-control-expose-headers' => expose_headers,
+          'access-control-max-age' => max_age_header
         }
         h['access-control-allow-credentials'] = 'true' if credentials
-        header_proc.call(h)
+        USE_HEADER_HASH ? Rack::Utils::HeaderHash.new(h) : h
       end
 
       protected
@@ -83,19 +144,56 @@ module Rack
 
       def to_preflight_headers(env)
         h = to_headers(env)
-        h.merge!('access-control-allow-headers' => env[Rack::Cors::HTTP_ACCESS_CONTROL_REQUEST_HEADERS]) if env[Rack::Cors::HTTP_ACCESS_CONTROL_REQUEST_HEADERS]
+        request_headers = env[Rack::Cors::HTTP_ACCESS_CONTROL_REQUEST_HEADERS]
+        h['access-control-allow-headers'] = request_headers if request_headers
         h
       end
 
-      def allow_headers?(request_headers)
-        headers = self.headers || []
-        return true if headers == :any
+      def allow_method?(request_method)
+        lookup = allowed_methods_lookup
+        lookup.key?(request_method) || lookup.key?(request_method.downcase)
+      end
 
-        request_headers = request_headers.split(/,\s*/) if request_headers.is_a?(String)
-        request_headers.all? do |header|
-          header = header.downcase
-          CORS_SIMPLE_HEADERS.include?(header) || headers.include?(header)
+      def allow_headers?(request_headers)
+        return true if @headers == :any
+
+        allowed = @headers
+        if request_headers.is_a?(String)
+          return allow_header?(request_headers, allowed) unless request_headers.include?(',')
+
+          request_headers = request_headers.split(COMMA_SPLIT_REGEX)
         end
+
+        request_headers.all? { |header| allow_header?(header, allowed) }
+      end
+
+      def allow_header?(header, allowed)
+        downcased = header.downcase
+        CORS_SIMPLE_HEADERS_MAP.key?(downcased) || allowed&.include?(downcased)
+      end
+
+      def allow_methods_header
+        @allow_methods_header ||= methods.collect { |m| m.to_s.upcase }.join(', ').freeze
+      end
+
+      def allowed_methods_lookup
+        return @allowed_methods_lookup if @allowed_methods_lookup
+
+        map = {}
+        methods.each do |m|
+          str = m.to_s
+          map[str] = true
+          map[str.upcase] = true
+        end
+        @allowed_methods_lookup = map
+      end
+
+      def expose_headers
+        @expose_headers ||= expose.nil? ? '' : expose.join(', ').freeze
+      end
+
+      def max_age_header
+        @max_age_header ||= max_age.to_s.freeze
       end
 
       def ensure_enum(var)

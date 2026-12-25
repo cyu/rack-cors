@@ -39,11 +39,11 @@ module Rack
       def allow_origin?(source, env = {})
         return true if public_resources?
 
-        !!@origins.detect do |origin|
-          if origin.is_a?(Proc)
+        @origins.any? do |origin|
+          if origin.is_a?(Regexp)
+            origin.match?(source)
+          elsif origin.is_a?(Proc)
             origin.call(source, env)
-          elsif origin.is_a?(Regexp)
-            source =~ origin
           else
             source == origin
           end
