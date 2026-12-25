@@ -24,7 +24,10 @@ module Rack
 
     OPTIONS     = 'OPTIONS'
 
-    DEFAULT_VARY_HEADERS = ['Origin'].freeze
+    DEFAULT_VARY_HEADER  = 'Origin'
+    DEFAULT_VARY_HEADERS = [DEFAULT_VARY_HEADER].freeze
+    COMMA_SPLIT_REGEX    = /,\s*/.freeze
+    HAS_ALT_SEPARATOR    = !::File::ALT_SEPARATOR.nil?
 
     def initialize(app, opts = {}, &block)
       @app = app
@@ -102,26 +105,23 @@ module Rack
       status, headers, body = @app.call env
 
       if add_headers
-        headers = add_headers.merge(headers)
-        debug(env) do
-          add_headers.each_pair do |key, value|
-            headers["x-rack-cors-original-#{key}"] = value if headers.key?(key)
+        if debug?
+          merged = add_headers.merge(headers)
+          debug(env) do
+            add_headers.each_pair do |key, value|
+              merged["x-rack-cors-original-#{key}"] = value if merged.key?(key)
+            end
           end
+          headers = merged
+        else
+          headers = add_headers.merge!(headers)
         end
       end
 
       # Vary header should ALWAYS mention Origin if there's ANY chance for the
       # response to be different depending on the Origin header value.
       # Better explained here: http://www.fastly.com/blog/best-practices-for-using-the-vary-header/
-      if vary_resource
-        vary = headers['vary']
-        cors_vary_headers = if vary_resource.vary_headers&.any?
-                              vary_resource.vary_headers
-                            else
-                              DEFAULT_VARY_HEADERS
-                            end
-        headers['vary'] = ((vary ? [vary].flatten.map { |v| v.split(/,\s*/) }.flatten : []) + cors_vary_headers).uniq.join(', ')
-      end
+      apply_vary_header(headers, vary_resource) if vary_resource
 
       result = env[ENV_KEY]
       result.append_header(headers) if debug? && result
@@ -156,12 +156,54 @@ module Rack
       path = env[PATH_INFO]
 
       if path
+        return path if clean_path?(path)
+
         path = Rack::Utils.unescape_path(path)
 
         path = Rack::Utils.clean_path_info(path) if Rack::Utils.valid_path?(path)
       end
 
       path
+    end
+
+    def clean_path?(path)
+      path.valid_encoding? &&
+        path.start_with?('/') &&
+        (path.bytesize == 1 || !path.end_with?('/')) &&
+        !path.include?('%') &&
+        !path.include?('//') &&
+        !path.include?('/.') &&
+        !path.include?("\0") &&
+        (!HAS_ALT_SEPARATOR || !path.include?(::File::ALT_SEPARATOR))
+    end
+
+    def apply_vary_header(headers, vary_resource)
+      vary = headers['vary']
+      if vary.nil?
+        headers['vary'] = vary_resource.default_vary_header
+        return
+      end
+
+      cors_vary_headers = vary_resource.effective_vary_headers
+      if vary.is_a?(String) && cors_vary_headers.equal?(DEFAULT_VARY_HEADERS) && !vary.include?(',')
+        if vary.empty?
+          headers['vary'] = DEFAULT_VARY_HEADER
+        elsif vary != DEFAULT_VARY_HEADER
+          headers['vary'] = "#{vary}, #{DEFAULT_VARY_HEADER}"
+        end
+      else
+        headers['vary'] = merge_vary_headers(vary, cors_vary_headers)
+      end
+    end
+
+    def merge_vary_headers(vary, cors_vary_headers)
+      existing =
+        if vary.is_a?(String)
+          vary.split(COMMA_SPLIT_REGEX)
+        else
+          Array(vary).flatten.flat_map { |v| v.split(COMMA_SPLIT_REGEX) }
+        end
+      (existing + cors_vary_headers).uniq.join(', ')
     end
 
     def all_resources

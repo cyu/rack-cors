@@ -521,6 +521,87 @@ describe Rack::Cors do
     end
   end
 
+  describe 'with Vary header edge cases' do
+    def vary_app(vary_value)
+      Rack::Builder.new do
+        use Rack::Cors do
+          allow do
+            origins '*'
+            resource '/api/*'
+          end
+        end
+        run ->(_env) { [200, vary_value.nil? ? {} : { 'vary' => vary_value }, ['ok']] }
+      end
+    end
+
+    it 'does not duplicate Origin when upstream already sets Origin' do
+      cors = vary_app('Origin')
+      _, headers, = cors.call('REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/api/items')
+      _(headers['vary']).must_equal 'Origin'
+    end
+
+    it 'appends Origin to a single upstream Vary token' do
+      cors = vary_app('Accept')
+      _, headers, = cors.call('REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/api/items')
+      _(headers['vary']).must_equal 'Accept, Origin'
+    end
+
+    it 'sets Origin when upstream Vary is empty string' do
+      cors = vary_app('')
+      _, headers, = cors.call('REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/api/items')
+      _(headers['vary']).must_equal 'Origin'
+    end
+
+    it 'deduplicates comma-separated upstream Vary values' do
+      cors = vary_app('Accept, Origin, Accept-Encoding')
+      _, headers, = cors.call('REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/api/items')
+      _(headers['vary']).must_equal 'Accept, Origin, Accept-Encoding'
+    end
+  end
+
+  describe 'with non-debug app overriding CORS headers' do
+    it 'preserves app headers without mutating original app hash' do
+      app_headers = { 'access-control-allow-origin' => 'http://foo.net' }
+      cors = Rack::Cors.new(->(_env) { [200, app_headers, ['ok']] }) do
+        allow do
+          origins '*'
+          resource '/api/*'
+        end
+      end
+
+      _, headers, = cors.call('REQUEST_METHOD' => 'GET', 'PATH_INFO' => '/api/items', 'HTTP_ORIGIN' => 'http://example.net')
+      _(headers['access-control-allow-origin']).must_equal 'http://foo.net'
+      _(app_headers.keys).must_equal ['access-control-allow-origin']
+    end
+  end
+
+  describe 'with Resource attribute updates and preflight method casing' do
+    it 'updates cached header values when Resource setters are called' do
+      resource = Rack::Cors::Resource.new(false, '/api/*', methods: [:get], expose: ['X-A'], max_age: 60, vary: ['Origin'])
+      env = { Rack::Cors::HTTP_ORIGIN => 'http://example.com' }
+
+      _(resource.to_headers(env)['access-control-allow-methods']).must_equal 'GET'
+      _(resource.to_headers(env)['access-control-expose-headers']).must_equal 'X-A'
+      _(resource.to_headers(env)['access-control-max-age']).must_equal '60'
+      _(resource.default_vary_header).must_equal 'Origin'
+
+      resource.methods = %w[get post]
+      resource.expose = %w[X-A X-B]
+      resource.max_age = 300
+      resource.vary_headers = %w[Origin Host]
+
+      _(resource.to_headers(env)['access-control-allow-methods']).must_equal 'GET, POST'
+      _(resource.to_headers(env)['access-control-expose-headers']).must_equal 'X-A, X-B'
+      _(resource.to_headers(env)['access-control-max-age']).must_equal '300'
+      _(resource.default_vary_header).must_equal 'Origin, Host'
+    end
+
+    it 'matches mixed-case Access-Control-Request-Method on preflight' do
+      preflight_request('http://localhost:3000', '/$batch', method: 'PoSt')
+      _(last_response).must_render_cors_success
+    end
+  end
+
   protected
 
   def cors_request(*args)
